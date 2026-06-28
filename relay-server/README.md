@@ -1,82 +1,141 @@
-# scrcpy Relay Server
+# scrcpy Relay Server — TLS/HTTPS
 
-Bridges your Android device and PC over the internet.
-Proxies 3 channels: **video**, **audio**, **control**.
+Bridges your Android device and PC over the internet using **TLS encryption**.
 
----
+## Architecture
 
-## Quick Start
+```
+[Android Phone]  ──TLS──►  [Relay Server]  ◄──TLS──  [PC - scrcpy client]
+                            (Oracle VPS)
+                            port 8443 = streams (video/audio/control)
+                            port 8444 = HTTPS status dashboard
+```
 
-### 1. Copy to your Oracle VPS
+## Ports
+
+| Port | Protocol | Purpose |
+|------|----------|---------|
+| 8443 | TLS      | scrcpy stream relay (video + audio + control) |
+| 8444 | HTTPS    | Status dashboard (browser accessible) |
+
+## Quick Start (Oracle Free Tier VPS)
+
+### 1. Install Node.js on your VPS
+
 ```bash
-scp -r relay-server/ ubuntu@YOUR_VPS_IP:~/scrcpy-relay/
-ssh ubuntu@YOUR_VPS_IP
-cd ~/scrcpy-relay
+curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
+sudo apt-get install -y nodejs
 ```
 
-### 2. Deploy
+### 2. Upload and install
+
 ```bash
-bash deploy.sh your-secret-token
+# Clone your repo on the VPS
+git clone https://github.com/Shantelwayne/Eviltwin.git
+cd Eviltwin/relay-server
+
+# No npm install needed — uses only Node.js built-ins
 ```
 
-### 3. Test
+### 3. Set environment variables
+
 ```bash
-# On your PC (run relay server locally first for testing)
-node server.js &
-node test-relay.js 127.0.0.1 8080 changeme-secret-token
-
-# Test against your VPS
-node test-relay.js YOUR_VPS_IP 8080 your-secret-token
+export RELAY_AUTH_TOKEN="your-strong-secret-here"
+export RELAY_PORT=8443
+export STATUS_PORT=8444
 ```
 
-### 4. Check Status
+### 4. Start the server
+
+```bash
+# Development (self-signed cert auto-generated)
+node server.js
+
+# Production with Let's Encrypt certs
+TLS_CERT=/etc/letsencrypt/live/yourdomain.com/fullchain.pem \
+TLS_KEY=/etc/letsencrypt/live/yourdomain.com/privkey.pem \
+node server.js
 ```
-http://YOUR_VPS_IP:8083/status
+
+### 5. Open firewall ports (Oracle Cloud)
+
+In Oracle Cloud Console → Virtual Cloud Network → Security Lists:
+- Add ingress rule: TCP port **8443**
+- Add ingress rule: TCP port **8444**
+
+Also on the VPS:
+```bash
+sudo iptables -I INPUT -p tcp --dport 8443 -j ACCEPT
+sudo iptables -I INPUT -p tcp --dport 8444 -j ACCEPT
 ```
 
----
+## TLS Certificates
 
-## Handshake Protocol
+### Development (auto self-signed)
+The server generates a self-signed cert automatically in `./certs/`.
+Clients must trust it (or disable cert verification for testing).
 
-Every connecting socket sends ONE line before raw streaming begins:
+### Production (Let's Encrypt — free)
+```bash
+sudo apt install certbot
+sudo certbot certonly --standalone -d yourdomain.com
 
+# Then start server with:
+TLS_CERT=/etc/letsencrypt/live/yourdomain.com/fullchain.pem \
+TLS_KEY=/etc/letsencrypt/live/yourdomain.com/privkey.pem \
+node server.js
+```
+
+## Status Dashboard
+
+Open in browser:
+```
+https://YOUR_VPS_IP:8444
+```
+
+Shows live session status, active channels, bytes relayed.
+
+> Note: With self-signed certs, browser will show a warning — click "Advanced → Proceed" for testing.
+
+## Connection Protocol
+
+Clients send a single handshake line after TLS handshake:
 ```
 TOKEN:ROLE:DEVICE_ID:CHANNEL\n
 ```
 
-| Field | Values | Example |
-|-------|--------|---------|
-| TOKEN | your secret | `mytoken123` |
-| ROLE | `PHONE` or `PC` | `PHONE` |
-| DEVICE_ID | alphanumeric/dash/underscore | `my-phone-01` |
-| CHANNEL | `video`, `audio`, or `control` | `video` |
+- `TOKEN`     = value of `RELAY_AUTH_TOKEN`
+- `ROLE`      = `PHONE` or `PC`
+- `DEVICE_ID` = unique device identifier (alphanumeric, max 64 chars)
+- `CHANNEL`   = `video`, `audio`, or `control`
 
-Server responds with `OK\n` then switches to raw byte proxying.
+Server responds `OK\n` on success, `ERR:AUTH\n` / `ERR:FULL\n` on failure.
 
----
+## Run as Service (systemd)
 
-## Ports
+```ini
+# /etc/systemd/system/scrcpy-relay.service
+[Unit]
+Description=scrcpy Relay Server
+After=network.target
 
-| Port | Purpose |
-|------|---------|
-| 8080 | Main relay (all 3 channels multiplexed) |
-| 8083 | HTTP status endpoint |
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/Eviltwin/relay-server
+Environment=RELAY_AUTH_TOKEN=your-secret-here
+Environment=RELAY_PORT=8443
+Environment=STATUS_PORT=8444
+ExecStart=/usr/bin/node server.js
+Restart=always
+RestartSec=5
 
----
+[Install]
+WantedBy=multi-user.target
+```
 
-## Environment Variables
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `RELAY_AUTH_TOKEN` | `changeme-secret-token` | Shared secret |
-
-**Change the token before deploying!**
-
----
-
-## Next Steps
-
-After relay server is working:
-1. Modify `DesktopConnection.java` on Android side
-2. Modify `server.c` on PC client side  
-3. Build Android app wrapper
+```bash
+sudo systemctl enable scrcpy-relay
+sudo systemctl start scrcpy-relay
+sudo systemctl status scrcpy-relay
+```

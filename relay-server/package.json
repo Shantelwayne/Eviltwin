@@ -1,13 +1,15 @@
 {
   "name": "scrcpy-relay-server",
-  "version": "1.0.0",
-  "description": "Relay server for scrcpy internet mirroring",
+  "version": "1.1.0",
+  "description": "TLS relay server for scrcpy internet screen mirroring",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "dev": "node --watch server.js"
+    "dev": "node --watch server.js",
+    "gencert": "mkdir -p certs && openssl req -x509 -newkey rsa:4096 -keyout certs/key.pem -out certs/cert.pem -days 365 -nodes -subj '/CN=localhost'"
   },
   "engines": {
     "node": ">=18.0.0"
-  }
+  },
+  "keywords": ["scrcpy", "relay", "tls", "android", "screen-mirror"]
 }

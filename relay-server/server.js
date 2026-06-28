@@ -1,43 +1,112 @@
 /**
- * scrcpy Relay Server
- * ------------------
- * Bridges the Android device (phone) and the PC client over the internet.
- * Proxies 3 independent channels: video, audio, control.
+ * scrcpy Relay Server — TLS/HTTPS Edition
+ * ----------------------------------------
+ * All connections are TLS encrypted (port 8443).
+ * HTTPS status dashboard on port 8444.
  *
- * Protocol:
- *   On connect, the client sends a single handshake line:
- *   "<ROLE>:<DEVICE_ID>:<CHANNEL>\n"
+ * Protocol (over TLS):
+ *   On connect, client sends a single handshake line:
+ *   "TOKEN:ROLE:DEVICE_ID:CHANNEL\n"
  *
- *   ROLE     = "PHONE" or "PC"
+ *   TOKEN     = shared secret (RELAY_AUTH_TOKEN env var)
+ *   ROLE      = "PHONE" or "PC"
  *   DEVICE_ID = unique string identifying the device (e.g. "myphone01")
- *   CHANNEL  = "video", "audio", or "control"
+ *   CHANNEL   = "video", "audio", or "control"
  *
- * Once both PHONE and PC connect on the same DEVICE_ID + CHANNEL,
- * the relay pipes raw bytes between them in both directions.
+ * TLS Certificates:
+ *   - Production:  use Let's Encrypt (see README)
+ *   - Development: auto-generated self-signed cert (stored in ./certs/)
+ *
+ * Environment variables:
+ *   RELAY_AUTH_TOKEN  — shared secret (default: changeme-secret-token)
+ *   RELAY_PORT        — TLS relay port (default: 8443)
+ *   STATUS_PORT       — HTTPS status port (default: 8444)
+ *   TLS_CERT          — path to TLS certificate (default: ./certs/cert.pem)
+ *   TLS_KEY           — path to TLS private key (default: ./certs/key.pem)
+ *   MAX_DEVICES       — max concurrent sessions (default: 10)
  */
 
 'use strict';
 
-const net = require('net');
-const crypto = require('crypto');
+const tls      = require('tls');
+const https    = require('https');
+const fs       = require('fs');
+const path     = require('path');
+const crypto   = require('crypto');
+const { execSync } = require('child_process');
 
-// ─── Configuration ───────────────────────────────────────────────────────────
+// ─── Configuration ────────────────────────────────────────────────────────────
 
 const CONFIG = {
-    port: 8080,               // single port for all channels
-    authToken: process.env.RELAY_AUTH_TOKEN || 'changeme-secret-token',
-    handshakeTimeout: 15000,  // ms to complete handshake before dropping
-    maxDevices: 10,           // max concurrent device sessions
+    port:             parseInt(process.env.RELAY_PORT)  || 8443,
+    statusPort:       parseInt(process.env.STATUS_PORT) || 8444,
+    authToken:        process.env.RELAY_AUTH_TOKEN      || 'changeme-secret-token',
+    certPath:         process.env.TLS_CERT              || path.join(__dirname, 'certs', 'cert.pem'),
+    keyPath:          process.env.TLS_KEY               || path.join(__dirname, 'certs', 'key.pem'),
+    handshakeTimeout: 15000,
+    maxDevices:       parseInt(process.env.MAX_DEVICES) || 10,
 };
+
+// ─── TLS Certificate Setup ────────────────────────────────────────────────────
+
+/**
+ * Generate a self-signed certificate for development/testing.
+ * On production, replace with Let's Encrypt certs.
+ */
+function ensureCertificates() {
+    const certDir = path.dirname(CONFIG.certPath);
+
+    if (!fs.existsSync(certDir)) {
+        fs.mkdirSync(certDir, { recursive: true });
+        logInfo('Created certs directory');
+    }
+
+    if (fs.existsSync(CONFIG.certPath) && fs.existsSync(CONFIG.keyPath)) {
+        logInfo('TLS certificates found');
+        return;
+    }
+
+    logInfo('Generating self-signed TLS certificate...');
+    try {
+        execSync(
+            `openssl req -x509 -newkey rsa:4096 -keyout "${CONFIG.keyPath}" ` +
+            `-out "${CONFIG.certPath}" -days 365 -nodes ` +
+            `-subj "/C=US/ST=Research/L=Lab/O=ScrcpyRelay/CN=localhost"`,
+            { stdio: 'pipe' }
+        );
+        logInfo('Self-signed certificate generated (valid 365 days)');
+        logInfo('For production, replace with Let\'s Encrypt certificates');
+    } catch (err) {
+        logError('Failed to generate certificate. Install openssl or provide certs manually.');
+        logError(`Expected at: ${CONFIG.certPath} and ${CONFIG.keyPath}`);
+        process.exit(1);
+    }
+}
+
+function loadTlsContext() {
+    try {
+        return {
+            key:  fs.readFileSync(CONFIG.keyPath),
+            cert: fs.readFileSync(CONFIG.certPath),
+            // Require TLS 1.2 minimum for security
+            minVersion: 'TLSv1.2',
+        };
+    } catch (err) {
+        logError(`Cannot read TLS files: ${err.message}`);
+        process.exit(1);
+    }
+}
 
 // ─── Session Store ────────────────────────────────────────────────────────────
 
 /**
  * sessions = {
  *   "deviceId": {
- *     "video":   { phone: socket|null, pc: socket|null },
- *     "audio":   { phone: socket|null, pc: socket|null },
- *     "control": { phone: socket|null, pc: socket|null },
+ *     video:   { phone: socket|null, pc: socket|null },
+ *     audio:   { phone: socket|null, pc: socket|null },
+ *     control: { phone: socket|null, pc: socket|null },
+ *     createdAt: timestamp,
+ *     bytesRelayed: { video: 0, audio: 0, control: 0 }
  *   }
  * }
  */
@@ -46,16 +115,15 @@ const sessions = {};
 const VALID_CHANNELS = ['video', 'audio', 'control'];
 const VALID_ROLES    = ['PHONE', 'PC'];
 
-// ─── Logging ─────────────────────────────────────────────────────────────────
+// ─── Logging ──────────────────────────────────────────────────────────────────
 
 function log(level, msg, extra = '') {
     const ts = new Date().toISOString();
-    console.log(`[${ts}] [${level.toUpperCase()}] ${msg} ${extra}`);
+    console.log(`[${ts}] [${level.toUpperCase().padEnd(5)}] ${msg} ${extra}`);
 }
-
-function logInfo(msg, extra)  { log('info',  msg, extra); }
-function logWarn(msg, extra)  { log('warn',  msg, extra); }
-function logError(msg, extra) { log('error', msg, extra); }
+function logInfo(msg, extra)  { log('INFO',  msg, extra || ''); }
+function logWarn(msg, extra)  { log('WARN',  msg, extra || ''); }
+function logError(msg, extra) { log('ERROR', msg, extra || ''); }
 
 // ─── Session Helpers ──────────────────────────────────────────────────────────
 
@@ -66,8 +134,9 @@ function getOrCreateSession(deviceId) {
             audio:   { phone: null, pc: null },
             control: { phone: null, pc: null },
             createdAt: Date.now(),
+            bytesRelayed: { video: 0, audio: 0, control: 0 },
         };
-        logInfo(`Session created for device: ${deviceId}`);
+        logInfo(`Session created: ${deviceId}`);
     }
     return sessions[deviceId];
 }
@@ -76,82 +145,74 @@ function cleanupSession(deviceId) {
     const session = sessions[deviceId];
     if (!session) return;
 
-    // Close any remaining open sockets in this session
-    for (const channel of VALID_CHANNELS) {
-        const ch = session[channel];
-        if (ch.phone && !ch.phone.destroyed) ch.phone.destroy();
-        if (ch.pc   && !ch.pc.destroyed)    ch.pc.destroy();
+    for (const ch of VALID_CHANNELS) {
+        const c = session[ch];
+        if (c.phone && !c.phone.destroyed) c.phone.destroy();
+        if (c.pc    && !c.pc.destroyed)    c.pc.destroy();
     }
 
     delete sessions[deviceId];
-    logInfo(`Session removed for device: ${deviceId}`);
+    logInfo(`Session removed: ${deviceId}`);
 }
 
 function countActiveSessions() {
     return Object.keys(sessions).length;
 }
 
-// ─── Piping ───────────────────────────────────────────────────────────────────
+function formatBytes(bytes) {
+    if (bytes < 1024) return `${bytes}B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
+}
 
-/**
- * Pipe two sockets together bidirectionally.
- * When one side closes, the other side is also closed.
- */
-function pipeSockets(socketA, socketB, deviceId, channel) {
-    logInfo(`Piping started: ${deviceId}/${channel}`);
+// ─── Bidirectional Pipe ───────────────────────────────────────────────────────
 
-    socketA.pipe(socketB);
-    socketB.pipe(socketA);
+function pipeSockets(phoneSocket, pcSocket, deviceId, channel) {
+    logInfo(`Pipe started: ${deviceId}/${channel}`);
 
-    function onEnd(role) {
+    const session = sessions[deviceId];
+
+    // Track bytes for stats
+    phoneSocket.on('data', (chunk) => {
+        if (session) session.bytesRelayed[channel] += chunk.length;
+    });
+
+    phoneSocket.pipe(pcSocket);
+    pcSocket.pipe(phoneSocket);
+
+    function teardown(from) {
         return () => {
-            logInfo(`Socket closed (${role}): ${deviceId}/${channel}`);
-            // Unpipe to avoid errors
-            socketA.unpipe(socketB);
-            socketB.unpipe(socketA);
+            logInfo(`Pipe closed (${from}): ${deviceId}/${channel}`);
+            phoneSocket.unpipe(pcSocket);
+            pcSocket.unpipe(phoneSocket);
+            if (!phoneSocket.destroyed) phoneSocket.destroy();
+            if (!pcSocket.destroyed)    pcSocket.destroy();
 
-            // Close both sides
-            if (!socketA.destroyed) socketA.destroy();
-            if (!socketB.destroyed) socketB.destroy();
-
-            // Check if entire session is done
-            const session = sessions[deviceId];
-            if (session) {
-                const allClosed = VALID_CHANNELS.every(ch => {
-                    const c = session[ch];
+            // If all channels are gone, clean up the session
+            if (sessions[deviceId]) {
+                const allDone = VALID_CHANNELS.every(ch => {
+                    const c = sessions[deviceId][ch];
                     return (!c.phone || c.phone.destroyed) &&
                            (!c.pc   || c.pc.destroyed);
                 });
-                if (allClosed) {
-                    cleanupSession(deviceId);
-                }
+                if (allDone) cleanupSession(deviceId);
             }
         };
     }
 
-    function onError(role) {
-        return (err) => {
-            logWarn(`Socket error (${role}): ${deviceId}/${channel} — ${err.message}`);
-        };
-    }
-
-    socketA.on('close', onEnd('phone'));
-    socketB.on('close', onEnd('pc'));
-    socketA.on('error', onError('phone'));
-    socketB.on('error', onError('pc'));
+    phoneSocket.on('close', teardown('phone'));
+    pcSocket.on('close',    teardown('pc'));
+    phoneSocket.on('error', (e) => logWarn(`Phone socket error ${deviceId}/${channel}: ${e.message}`));
+    pcSocket.on('error',    (e) => logWarn(`PC socket error ${deviceId}/${channel}: ${e.message}`));
 }
 
 // ─── Handshake Parser ─────────────────────────────────────────────────────────
 
-/**
- * Reads the first line from the socket to get the handshake.
- * Format: "TOKEN:ROLE:DEVICE_ID:CHANNEL\n"
- * Returns { role, deviceId, channel } or null on failure.
- */
 function readHandshake(socket, callback) {
     let buffer = '';
+
     const timer = setTimeout(() => {
-        logWarn('Handshake timeout', socket.remoteAddress);
+        logWarn(`Handshake timeout: ${socket.remoteAddress}`);
         socket.destroy();
     }, CONFIG.handshakeTimeout);
 
@@ -159,11 +220,9 @@ function readHandshake(socket, callback) {
 
     function onData(data) {
         buffer += data;
-        const newlineIdx = buffer.indexOf('\n');
-        if (newlineIdx === -1) {
-            // Haven't received full line yet
-            if (buffer.length > 256) {
-                // Too long, reject
+        const idx = buffer.indexOf('\n');
+        if (idx === -1) {
+            if (buffer.length > 512) {
                 clearTimeout(timer);
                 socket.removeListener('data', onData);
                 socket.destroy();
@@ -171,201 +230,260 @@ function readHandshake(socket, callback) {
             return;
         }
 
-        // Got a full line
         clearTimeout(timer);
         socket.removeListener('data', onData);
 
-        // Switch back to binary mode for raw stream proxying
+        // Switch back to binary (raw bytes) for stream proxying
         socket.setEncoding(null);
 
-        const line = buffer.substring(0, newlineIdx).trim();
-        const parts = line.split(':');
+        const line   = buffer.substring(0, idx).trim();
+        const parts  = line.split(':');
 
         if (parts.length !== 4) {
-            logWarn(`Invalid handshake format from ${socket.remoteAddress}: "${line}"`);
+            logWarn(`Bad handshake from ${socket.remoteAddress}: "${line}"`);
             socket.destroy();
             return;
         }
 
         const [token, role, deviceId, channel] = parts;
 
-        // Validate auth token
-        if (token !== CONFIG.authToken) {
-            logWarn(`Invalid auth token from ${socket.remoteAddress}`);
+        // Auth
+        if (!crypto.timingSafeEqual(
+            Buffer.from(token),
+            Buffer.from(CONFIG.authToken)
+        )) {
+            logWarn(`Bad auth token from ${socket.remoteAddress}`);
+            socket.write('ERR:AUTH\n');
             socket.destroy();
             return;
         }
 
-        // Validate role
         if (!VALID_ROLES.includes(role)) {
-            logWarn(`Invalid role "${role}" from ${socket.remoteAddress}`);
+            logWarn(`Bad role "${role}" from ${socket.remoteAddress}`);
             socket.destroy();
             return;
         }
 
-        // Validate channel
         if (!VALID_CHANNELS.includes(channel)) {
-            logWarn(`Invalid channel "${channel}" from ${socket.remoteAddress}`);
+            logWarn(`Bad channel "${channel}" from ${socket.remoteAddress}`);
             socket.destroy();
             return;
         }
 
-        // Validate device ID (alphanumeric + dash/underscore only)
         if (!/^[a-zA-Z0-9_-]{1,64}$/.test(deviceId)) {
-            logWarn(`Invalid device ID "${deviceId}" from ${socket.remoteAddress}`);
+            logWarn(`Bad deviceId "${deviceId}" from ${socket.remoteAddress}`);
             socket.destroy();
             return;
         }
 
-        callback({ token, role, deviceId, channel });
+        callback({ role, deviceId, channel });
     }
 
     socket.on('data', onData);
-
     socket.on('error', (err) => {
         clearTimeout(timer);
-        logWarn(`Handshake socket error: ${err.message}`);
+        logWarn(`Handshake error: ${err.message}`);
     });
 }
 
 // ─── Connection Handler ───────────────────────────────────────────────────────
 
 function handleConnection(socket) {
-    logInfo(`New connection from ${socket.remoteAddress}:${socket.remotePort}`);
+    const peer = `${socket.remoteAddress}:${socket.remotePort}`;
+    logInfo(`New TLS connection from ${peer}`);
 
-    // Set socket options for low latency (important for control channel)
-    socket.setNoDelay(true);
-    socket.setTimeout(0); // no idle timeout once connected
+    socket.setNoDelay(true);   // low latency for control messages
+    socket.setTimeout(0);      // no idle timeout once streaming
 
     readHandshake(socket, ({ role, deviceId, channel }) => {
-        logInfo(`Handshake OK: role=${role} device=${deviceId} channel=${channel}`,
-                `from ${socket.remoteAddress}`);
+        logInfo(`Handshake OK [${role}] ${deviceId}/${channel} from ${peer}`);
 
-        // Check session limit
+        // Session limit check
         if (!sessions[deviceId] && countActiveSessions() >= CONFIG.maxDevices) {
-            logWarn(`Max sessions reached, rejecting device: ${deviceId}`);
+            logWarn(`Max sessions (${CONFIG.maxDevices}) reached, rejecting ${deviceId}`);
+            socket.write('ERR:FULL\n');
             socket.destroy();
             return;
         }
 
         const session = getOrCreateSession(deviceId);
-        const ch = session[channel];
-        const roleKey = role === 'PHONE' ? 'phone' : 'pc';
+        const ch      = session[channel];
+        const selfKey = role === 'PHONE' ? 'phone' : 'pc';
         const peerKey = role === 'PHONE' ? 'pc' : 'phone';
 
-        // If this role is already registered for this channel, reject duplicate
-        if (ch[roleKey] && !ch[roleKey].destroyed) {
-            logWarn(`Duplicate ${role} connection for ${deviceId}/${channel}`);
+        // Reject duplicate connections for same role+channel
+        if (ch[selfKey] && !ch[selfKey].destroyed) {
+            logWarn(`Duplicate ${role} for ${deviceId}/${channel}`);
+            socket.write('ERR:DUP\n');
             socket.destroy();
             return;
         }
 
         // Register this socket
-        ch[roleKey] = socket;
+        ch[selfKey] = socket;
         logInfo(`Registered ${role} for ${deviceId}/${channel}`);
 
-        // Send acknowledgment back to the connecting party
-        // so they know registration succeeded
+        // Acknowledge registration
         socket.write('OK\n');
 
-        // Handle premature disconnect (before pairing)
+        // Handle disconnect before peer arrives
         socket.once('close', () => {
-            if (ch[roleKey] === socket) {
-                ch[roleKey] = null;
-                logInfo(`${role} disconnected before pairing: ${deviceId}/${channel}`);
-
-                // Check if session is now completely empty
-                const allEmpty = VALID_CHANNELS.every(c => {
-                    return !sessions[deviceId]?.[c]?.phone &&
-                           !sessions[deviceId]?.[c]?.pc;
+            if (ch[selfKey] === socket) {
+                ch[selfKey] = null;
+                logInfo(`${role} left before pairing: ${deviceId}/${channel}`);
+                // Clean up if session is now completely empty
+                const isEmpty = VALID_CHANNELS.every(c => {
+                    const s = sessions[deviceId]?.[c];
+                    return !s?.phone && !s?.pc;
                 });
-                if (allEmpty && sessions[deviceId]) {
+                if (isEmpty && sessions[deviceId]) {
                     cleanupSession(deviceId);
                 }
             }
         });
 
-        // Check if the peer is already waiting — if so, start piping
+        // If peer is ready, start piping immediately
         if (ch[peerKey] && !ch[peerKey].destroyed) {
-            logInfo(`Both sides ready, starting pipe: ${deviceId}/${channel}`);
-
-            // Remove the premature-close handler since we're now piping
+            logInfo(`Both sides ready — piping: ${deviceId}/${channel}`);
             socket.removeAllListeners('close');
             ch[peerKey].removeAllListeners('close');
 
-            if (role === 'PHONE') {
-                pipeSockets(socket, ch[peerKey], deviceId, channel);
-            } else {
-                pipeSockets(ch[peerKey], socket, deviceId, channel);
-            }
+            const phoneSocket = role === 'PHONE' ? socket : ch[peerKey];
+            const pcSocket    = role === 'PC'    ? socket : ch[peerKey];
+            pipeSockets(phoneSocket, pcSocket, deviceId, channel);
         } else {
-            logInfo(`Waiting for peer (${peerKey}) on ${deviceId}/${channel}`);
+            logInfo(`Waiting for peer on ${deviceId}/${channel}...`);
         }
     });
 }
 
-// ─── Status Server (port 8083) ────────────────────────────────────────────────
+// ─── HTTPS Status Dashboard ───────────────────────────────────────────────────
 
-/**
- * Simple HTTP status endpoint so you can check relay health.
- * GET http://your-server:8083/status
- */
-const http = require('http');
-const statusServer = http.createServer((req, res) => {
-    if (req.url === '/status') {
-        const status = {
-            uptime: process.uptime(),
-            activeSessions: countActiveSessions(),
-            sessions: Object.keys(sessions).map(id => ({
-                deviceId: id,
-                channels: VALID_CHANNELS.map(ch => ({
-                    name: ch,
-                    phoneConnected: !!(sessions[id][ch].phone && !sessions[id][ch].phone.destroyed),
-                    pcConnected:    !!(sessions[id][ch].pc    && !sessions[id][ch].pc.destroyed),
-                })),
-                age: Math.round((Date.now() - sessions[id].createdAt) / 1000) + 's',
-            })),
-        };
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(status, null, 2));
-    } else {
-        res.writeHead(404);
-        res.end('Not found');
-    }
-});
+function buildStatusHandler(tlsContext) {
+    return https.createServer(tlsContext, (req, res) => {
+        // CORS headers so a browser dashboard can query this
+        res.setHeader('Access-Control-Allow-Origin', '*');
 
-// ─── Main Server ──────────────────────────────────────────────────────────────
+        if (req.method === 'GET' && req.url === '/status') {
+            const data = {
+                ok: true,
+                uptime:         Math.round(process.uptime()) + 's',
+                activeSessions: countActiveSessions(),
+                maxSessions:    CONFIG.maxDevices,
+                sessions: Object.keys(sessions).map(id => {
+                    const s = sessions[id];
+                    return {
+                        deviceId: id,
+                        age: Math.round((Date.now() - s.createdAt) / 1000) + 's',
+                        channels: VALID_CHANNELS.map(ch => ({
+                            name:          ch,
+                            phoneOnline:   !!(s[ch].phone && !s[ch].phone.destroyed),
+                            pcOnline:      !!(s[ch].pc    && !s[ch].pc.destroyed),
+                            bytesRelayed:  formatBytes(s.bytesRelayed[ch]),
+                        })),
+                    };
+                }),
+            };
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(data, null, 2));
 
-const server = net.createServer(handleConnection);
+        } else if (req.method === 'GET' && req.url === '/') {
+            // Simple HTML dashboard
+            const rows = Object.keys(sessions).map(id => {
+                const s = sessions[id];
+                const age = Math.round((Date.now() - s.createdAt) / 1000);
+                const channelStatus = VALID_CHANNELS.map(ch => {
+                    const phone = s[ch].phone && !s[ch].phone.destroyed ? '🟢' : '🔴';
+                    const pc    = s[ch].pc    && !s[ch].pc.destroyed    ? '🟢' : '🔴';
+                    return `${ch}: phone${phone} pc${pc} (${formatBytes(s.bytesRelayed[ch])})`;
+                }).join(' | ');
+                return `<tr><td>${id}</td><td>${age}s</td><td>${channelStatus}</td></tr>`;
+            }).join('');
 
-server.on('error', (err) => {
-    logError(`Server error: ${err.message}`);
-});
+            const html = `<!DOCTYPE html>
+<html>
+<head>
+  <title>scrcpy Relay Status</title>
+  <meta http-equiv="refresh" content="5">
+  <style>
+    body { font-family: monospace; background: #111; color: #eee; padding: 20px; }
+    h1   { color: #4af; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { border: 1px solid #333; padding: 8px 12px; text-align: left; }
+    th { background: #222; color: #4af; }
+    tr:nth-child(even) { background: #1a1a1a; }
+    .stat { display: inline-block; margin: 0 20px 15px 0; }
+    .stat span { font-size: 2em; color: #4af; }
+  </style>
+</head>
+<body>
+  <h1>🖥️ scrcpy Relay Server</h1>
+  <div>
+    <div class="stat">Uptime: <span>${Math.round(process.uptime())}s</span></div>
+    <div class="stat">Active Sessions: <span>${countActiveSessions()}/${CONFIG.maxDevices}</span></div>
+  </div>
+  <table>
+    <tr><th>Device ID</th><th>Age</th><th>Channels</th></tr>
+    ${rows || '<tr><td colspan="3" style="color:#666">No active sessions</td></tr>'}
+  </table>
+  <p style="color:#555; font-size:0.8em">Auto-refreshes every 5 seconds</p>
+</body>
+</html>`;
+            res.writeHead(200, { 'Content-Type': 'text/html' });
+            res.end(html);
 
-server.listen(CONFIG.port, '0.0.0.0', () => {
-    logInfo(`scrcpy Relay Server listening on port ${CONFIG.port}`);
-    logInfo(`Auth token: ${CONFIG.authToken}`);
-    logInfo(`Max devices: ${CONFIG.maxDevices}`);
-});
-
-statusServer.listen(8083, '0.0.0.0', () => {
-    logInfo(`Status server listening on port 8083`);
-});
-
-// ─── Graceful Shutdown ────────────────────────────────────────────────────────
-
-process.on('SIGTERM', () => {
-    logInfo('SIGTERM received, shutting down...');
-    server.close(() => {
-        logInfo('All connections closed');
-        process.exit(0);
+        } else {
+            res.writeHead(404);
+            res.end('Not found');
+        }
     });
-});
+}
 
-process.on('uncaughtException', (err) => {
-    logError(`Uncaught exception: ${err.message}`, err.stack);
-});
+// ─── Boot Sequence ────────────────────────────────────────────────────────────
 
-process.on('unhandledRejection', (reason) => {
-    logError(`Unhandled rejection: ${reason}`);
-});
+function main() {
+    logInfo('=== scrcpy Relay Server (TLS) ===');
+
+    // Step 1: Ensure we have TLS certs
+    ensureCertificates();
+    const tlsContext = loadTlsContext();
+
+    // Step 2: Start TLS relay server (phone <-> PC streams)
+    const relayServer = tls.createServer(tlsContext, handleConnection);
+
+    relayServer.on('error', (err) => {
+        logError(`Relay server error: ${err.message}`);
+    });
+
+    relayServer.listen(CONFIG.port, '0.0.0.0', () => {
+        logInfo(`TLS relay  listening on port ${CONFIG.port}`);
+        logInfo(`Auth token: ${CONFIG.authToken}`);
+    });
+
+    // Step 3: Start HTTPS status dashboard
+    const statusServer = buildStatusHandler(tlsContext);
+
+    statusServer.on('error', (err) => {
+        logError(`Status server error: ${err.message}`);
+    });
+
+    statusServer.listen(CONFIG.statusPort, '0.0.0.0', () => {
+        logInfo(`HTTPS status dashboard: https://YOUR_SERVER_IP:${CONFIG.statusPort}`);
+    });
+
+    // Step 4: Graceful shutdown
+    process.on('SIGTERM', () => {
+        logInfo('SIGTERM — shutting down gracefully...');
+        relayServer.close(() => {
+            statusServer.close(() => {
+                logInfo('Shutdown complete');
+                process.exit(0);
+            });
+        });
+    });
+
+    process.on('uncaughtException',  (err) => logError(`Uncaught: ${err.message}`, err.stack));
+    process.on('unhandledRejection', (r)   => logError(`Unhandled rejection: ${r}`));
+}
+
+main();

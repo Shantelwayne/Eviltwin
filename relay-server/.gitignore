@@ -1,0 +1,10 @@
+# Never commit TLS private keys or certificates
+certs/
+*.pem
+*.key
+*.crt
+*.p12
+
+# Node
+node_modules/
+npm-debug.log
