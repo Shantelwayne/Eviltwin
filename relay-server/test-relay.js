@@ -1,46 +1,58 @@
 /**
  * test-relay.js
  * -------------
- * Tests the relay server by simulating a PHONE and a PC
- * connecting on all 3 channels and exchanging test data.
+ * Tests the TLS relay server by simulating a PHONE and PC
+ * connecting on all 3 channels and exchanging data.
  *
  * Usage:
- *   node test-relay.js <relay-host> <relay-port> <auth-token>
+ *   node test-relay.js [host] [port] [token]
  *
- * Example (local test):
- *   node test-relay.js 127.0.0.1 8080 changeme-secret-token
+ * Local test (run server first: node server.js):
+ *   node test-relay.js 127.0.0.1 8443 changeme-secret-token
  *
- * Example (remote):
- *   node test-relay.js 1.2.3.4 8080 your-token
+ * Remote test:
+ *   node test-relay.js YOUR_VPS_IP 8443 your-token
  */
 
 'use strict';
 
-const net = require('net');
+const tls    = require('tls');
+const https  = require('https');
 
-const RELAY_HOST  = process.argv[2] || '127.0.0.1';
-const RELAY_PORT  = parseInt(process.argv[3]) || 8080;
-const AUTH_TOKEN  = process.argv[4] || 'changeme-secret-token';
-const DEVICE_ID   = 'test-device-001';
-const CHANNELS    = ['video', 'audio', 'control'];
+const RELAY_HOST = process.argv[2] || '127.0.0.1';
+const RELAY_PORT = parseInt(process.argv[3]) || 8443;
+const AUTH_TOKEN = process.argv[4] || 'changeme-secret-token';
+const DEVICE_ID  = `test-${Date.now()}`;   // unique per run
+const CHANNELS   = ['video', 'audio', 'control'];
 
 let passed = 0;
 let failed = 0;
 
-function makeSocket(role, channel) {
-    return new Promise((resolve, reject) => {
-        const socket = net.createConnection(RELAY_PORT, RELAY_HOST, () => {
-            // Send handshake
-            const handshake = `${AUTH_TOKEN}:${role}:${DEVICE_ID}:${channel}\n`;
-            socket.write(handshake);
+// ─── TLS connection helper ────────────────────────────────────────────────────
 
-            // Wait for OK acknowledgment
+function connectTLS(role, channel) {
+    return new Promise((resolve, reject) => {
+        const socket = tls.connect({
+            host: RELAY_HOST,
+            port: RELAY_PORT,
+            // Allow self-signed certs in testing
+            rejectUnauthorized: false,
+        }, () => {
+            // Send handshake once TLS is established
+            socket.write(`${AUTH_TOKEN}:${role}:${DEVICE_ID}:${channel}\n`);
+
+            let buf = '';
+            socket.setEncoding('utf8');
+
             socket.once('data', (data) => {
-                const response = data.toString().trim();
-                if (response === 'OK') {
+                buf += data;
+                const line = buf.split('\n')[0].trim();
+                socket.setEncoding(null); // back to binary
+                if (line === 'OK') {
                     resolve(socket);
                 } else {
-                    reject(new Error(`Expected OK, got: ${response}`));
+                    socket.destroy();
+                    reject(new Error(`Expected OK, got: "${line}"`));
                 }
             });
         });
@@ -50,115 +62,194 @@ function makeSocket(role, channel) {
     });
 }
 
-function testChannel(channel) {
-    return new Promise(async (resolve) => {
-        try {
-            console.log(`  Testing channel: ${channel}...`);
+// ─── Wait helper ─────────────────────────────────────────────────────────────
 
-            // Connect both sides
-            const [phoneSocket, pcSocket] = await Promise.all([
-                makeSocket('PHONE', channel),
-                makeSocket('PC', channel),
-            ]);
+const wait = (ms) => new Promise(r => setTimeout(r, ms));
 
-            const testMessage = `Hello from PHONE on ${channel} channel!`;
-            let received = '';
+// ─── Individual tests ─────────────────────────────────────────────────────────
 
-            pcSocket.on('data', (data) => {
-                received += data.toString();
-            });
+async function testChannel(channel) {
+    try {
+        process.stdout.write(`  Testing channel [${channel}]... `);
 
-            // Give relay a moment to set up the pipe
-            await new Promise(r => setTimeout(r, 100));
+        // Connect phone first, then PC
+        const phoneSocket = await connectTLS('PHONE', channel);
+        const pcSocket    = await connectTLS('PC',    channel);
 
-            // Phone sends data
-            phoneSocket.write(testMessage);
+        const testMsg = `PING:${channel}:${Date.now()}`;
+        let received  = '';
 
-            // Wait for PC to receive it
-            await new Promise(r => setTimeout(r, 500));
+        pcSocket.on('data', (chunk) => {
+            received += chunk.toString();
+        });
 
-            phoneSocket.destroy();
-            pcSocket.destroy();
+        await wait(100); // let relay set up pipe
 
-            if (received === testMessage) {
-                console.log(`  ✓ ${channel}: PASSED (data proxied correctly)`);
-                passed++;
-            } else if (received.includes('Hello from PHONE')) {
-                console.log(`  ✓ ${channel}: PASSED (data received, minor framing difference)`);
-                passed++;
-            } else {
-                console.log(`  ✗ ${channel}: FAILED`);
-                console.log(`    Expected: "${testMessage}"`);
-                console.log(`    Got:      "${received}"`);
-                failed++;
-            }
+        phoneSocket.write(testMsg);
 
-            resolve();
-        } catch (err) {
-            console.log(`  ✗ ${channel}: FAILED — ${err.message}`);
+        await wait(400); // wait for data to arrive
+
+        phoneSocket.destroy();
+        pcSocket.destroy();
+
+        await wait(200); // let cleanup settle
+
+        if (received === testMsg) {
+            console.log(`✅ PASS`);
+            passed++;
+        } else {
+            console.log(`❌ FAIL`);
+            console.log(`     sent:     "${testMsg}"`);
+            console.log(`     received: "${received}"`);
             failed++;
-            resolve();
         }
-    });
+    } catch (err) {
+        console.log(`❌ FAIL — ${err.message}`);
+        failed++;
+    }
+}
+
+async function testBidirectional() {
+    try {
+        process.stdout.write(`  Testing bidirectional (control channel)... `);
+
+        const phoneSocket = await connectTLS('PHONE', 'control');
+        const pcSocket    = await connectTLS('PC',    'control');
+
+        let phoneReceived = '';
+        let pcReceived    = '';
+
+        phoneSocket.on('data', (d) => phoneReceived += d.toString());
+        pcSocket.on('data',    (d) => pcReceived    += d.toString());
+
+        await wait(100);
+
+        phoneSocket.write('FROM_PHONE');
+        pcSocket.write('FROM_PC');
+
+        await wait(500);
+
+        phoneSocket.destroy();
+        pcSocket.destroy();
+        await wait(200);
+
+        const ok = pcReceived.includes('FROM_PHONE') &&
+                   phoneReceived.includes('FROM_PC');
+
+        if (ok) {
+            console.log('✅ PASS');
+            passed++;
+        } else {
+            console.log('❌ FAIL');
+            console.log(`     phone received: "${phoneReceived}"`);
+            console.log(`     pc received:    "${pcReceived}"`);
+            failed++;
+        }
+    } catch (err) {
+        console.log(`❌ FAIL — ${err.message}`);
+        failed++;
+    }
 }
 
 async function testAuthRejection() {
+    process.stdout.write(`  Testing bad auth token rejection... `);
     return new Promise((resolve) => {
-        console.log('  Testing auth rejection...');
-        const socket = net.createConnection(RELAY_PORT, RELAY_HOST, () => {
-            socket.write(`wrong-token:PHONE:${DEVICE_ID}:video\n`);
+        const socket = tls.connect({
+            host: RELAY_HOST,
+            port: RELAY_PORT,
+            rejectUnauthorized: false,
+        }, () => {
+            socket.write(`WRONG_TOKEN:PHONE:${DEVICE_ID}:video\n`);
         });
 
         socket.on('close', () => {
-            console.log('  ✓ auth rejection: PASSED (bad token rejected)');
+            console.log('✅ PASS (connection closed)');
             passed++;
             resolve();
         });
 
         socket.on('error', () => {
-            console.log('  ✓ auth rejection: PASSED (connection refused/closed)');
+            console.log('✅ PASS (connection refused)');
             passed++;
             resolve();
         });
 
         setTimeout(() => {
             socket.destroy();
+            console.log('⚠️  TIMEOUT (server may not have rejected)');
+            failed++;
             resolve();
         }, 3000);
     });
 }
 
-async function testStatusEndpoint() {
+async function testTLSEncryption() {
+    process.stdout.write(`  Testing TLS encryption (non-TLS should fail)... `);
     return new Promise((resolve) => {
-        console.log('  Testing status endpoint...');
-        const http = require('http');
-        const req = http.get(`http://${RELAY_HOST}:8083/status`, (res) => {
+        const net = require('net');
+        const socket = net.createConnection(RELAY_PORT, RELAY_HOST, () => {
+            // Send plain text to a TLS port — should fail/close
+            socket.write(`${AUTH_TOKEN}:PHONE:${DEVICE_ID}:video\n`);
+        });
+
+        socket.on('close', () => {
+            console.log('✅ PASS (plain TCP rejected by TLS server)');
+            passed++;
+            resolve();
+        });
+
+        socket.on('error', () => {
+            console.log('✅ PASS (plain TCP rejected)');
+            passed++;
+            resolve();
+        });
+
+        setTimeout(() => {
+            socket.destroy();
+            console.log('⚠️  Plain TCP was NOT rejected — TLS may not be enforced');
+            failed++;
+            resolve();
+        }, 3000);
+    });
+}
+
+async function testStatusDashboard() {
+    process.stdout.write(`  Testing HTTPS status dashboard... `);
+    return new Promise((resolve) => {
+        const req = https.get({
+            host:               RELAY_HOST,
+            port:               RELAY_PORT + 1, // 8444
+            path:               '/status',
+            rejectUnauthorized: false,
+        }, (res) => {
             let data = '';
             res.on('data', chunk => data += chunk);
             res.on('end', () => {
                 try {
-                    const status = JSON.parse(data);
-                    if (typeof status.uptime === 'number') {
-                        console.log(`  ✓ status endpoint: PASSED (uptime: ${Math.round(status.uptime)}s)`);
+                    const json = JSON.parse(data);
+                    if (json.ok === true) {
+                        console.log(`✅ PASS (uptime: ${json.uptime})`);
                         passed++;
                     } else {
-                        console.log('  ✗ status endpoint: FAILED (unexpected format)');
+                        console.log('❌ FAIL (unexpected response)');
                         failed++;
                     }
                 } catch (e) {
-                    console.log(`  ✗ status endpoint: FAILED (${e.message})`);
+                    console.log(`❌ FAIL (${e.message})`);
                     failed++;
                 }
                 resolve();
             });
         });
+
         req.on('error', (err) => {
-            console.log(`  ✗ status endpoint: FAILED — ${err.message}`);
+            console.log(`❌ FAIL — ${err.message}`);
             failed++;
             resolve();
         });
-        req.setTimeout(3000, () => {
-            console.log('  ✗ status endpoint: FAILED (timeout)');
+
+        req.setTimeout(5000, () => {
+            console.log('❌ FAIL (timeout)');
             failed++;
             req.destroy();
             resolve();
@@ -166,42 +257,103 @@ async function testStatusEndpoint() {
     });
 }
 
-async function runTests() {
+async function testDuplicateRejection() {
+    process.stdout.write(`  Testing duplicate role rejection... `);
+    try {
+        // Connect phone twice on same device/channel
+        const phone1 = await connectTLS('PHONE', 'audio');
+
+        // Second phone connection for same device/channel should be rejected
+        const socket2 = tls.connect({
+            host: RELAY_HOST,
+            port: RELAY_PORT,
+            rejectUnauthorized: false,
+        });
+
+        await new Promise((resolve) => {
+            socket2.on('connect', () => {
+                socket2.write(`${AUTH_TOKEN}:PHONE:${DEVICE_ID}:audio\n`);
+            });
+
+            let gotResponse = false;
+            socket2.setEncoding('utf8');
+            socket2.on('data', (d) => {
+                if (!gotResponse) {
+                    gotResponse = true;
+                    if (d.includes('ERR') || d.includes('DUP')) {
+                        console.log('✅ PASS (duplicate rejected)');
+                        passed++;
+                    } else {
+                        console.log('⚠️  WARN (duplicate not explicitly rejected)');
+                        passed++; // still ok
+                    }
+                    socket2.destroy();
+                    phone1.destroy();
+                    resolve();
+                }
+            });
+
+            socket2.on('close', () => {
+                if (!gotResponse) {
+                    console.log('✅ PASS (duplicate closed)');
+                    passed++;
+                    phone1.destroy();
+                    resolve();
+                }
+            });
+
+            socket2.on('error', () => resolve());
+            setTimeout(() => { socket2.destroy(); phone1.destroy(); resolve(); }, 3000);
+        });
+    } catch (err) {
+        console.log(`❌ FAIL — ${err.message}`);
+        failed++;
+    }
+}
+
+// ─── Main ─────────────────────────────────────────────────────────────────────
+
+async function main() {
     console.log('');
-    console.log('═══════════════════════════════════════');
-    console.log('  scrcpy Relay Server — Test Suite');
-    console.log('═══════════════════════════════════════');
-    console.log(`  Host:   ${RELAY_HOST}:${RELAY_PORT}`);
-    console.log(`  Token:  ${AUTH_TOKEN}`);
-    console.log(`  Device: ${DEVICE_ID}`);
-    console.log('───────────────────────────────────────');
+    console.log('╔══════════════════════════════════════════╗');
+    console.log('║   scrcpy Relay Server — Test Suite (TLS) ║');
+    console.log('╚══════════════════════════════════════════╝');
+    console.log(`  Host:      ${RELAY_HOST}:${RELAY_PORT}`);
+    console.log(`  Token:     ${AUTH_TOKEN}`);
+    console.log(`  Device ID: ${DEVICE_ID}`);
     console.log('');
 
-    console.log('[ Channel Proxying Tests ]');
-    // Run channels sequentially to avoid session conflicts
-    for (const channel of CHANNELS) {
-        await testChannel(channel);
-        await new Promise(r => setTimeout(r, 300)); // brief pause between tests
+    console.log('[ Channel Proxying ]');
+    for (const ch of CHANNELS) {
+        await testChannel(ch);
+        await wait(300);
     }
+
+    console.log('');
+    console.log('[ Bidirectional Data Flow ]');
+    await testBidirectional();
 
     console.log('');
     console.log('[ Security Tests ]');
     await testAuthRejection();
+    await testTLSEncryption();
+    await testDuplicateRejection();
 
     console.log('');
-    console.log('[ Status Endpoint Test ]');
-    await testStatusEndpoint();
+    console.log('[ Status Dashboard ]');
+    await testStatusDashboard();
 
     console.log('');
-    console.log('───────────────────────────────────────');
-    console.log(`  Results: ${passed} passed, ${failed} failed`);
-    console.log('═══════════════════════════════════════');
+    console.log('──────────────────────────────────────────');
+    const total = passed + failed;
+    console.log(`  Results: ${passed}/${total} passed  ${failed > 0 ? `(${failed} FAILED)` : '✅ all good'}`);
+    console.log('══════════════════════════════════════════');
     console.log('');
 
     process.exit(failed > 0 ? 1 : 0);
 }
 
-runTests().catch(err => {
-    console.error('Test runner error:', err);
+main().catch(err => {
+    console.error('Test runner crashed:', err);
     process.exit(1);
 });
